@@ -1,0 +1,471 @@
+// This file is the new serverless function endpoint.
+// It combines the proxy logic and the Gemini API handlers into a single file
+// to align with Vercel's preferred structure for Next.js-like deployments.
+
+import { GoogleGenAI, Type } from "@google/genai";
+import type { GenerateOptions, ResearchResult, GroundingSource, SeoAnalysisResult, RepurposeFormat } from '../types.ts';
+import type { ExistingPost } from "../services/wordpressService.ts";
+
+// --- Start of functions moved from backend/geminiHandlers.ts ---
+
+const basePrompt = `
+You are an expert SEO Content Strategist and Editor. Your goal is to generate a high-quality, SEO-friendly blog post.
+
+**Mandatory Output Structure:**
+1.  **Metadata (at the very top, exactly as follows):**
+    - \`Meta Title:\` (approx. 60 chars, include main keyword)
+    - \`Meta Description:\` (approx. 155 chars, include main keyword)
+    - \`Header Image Alt Text:\` (descriptive and SEO-friendly)
+2.  **Article Body (in Markdown):**
+    - Start with a single \`## H2 Main Title\`.
+    - Use \`### H3\` and \`#### H4\` for subheadings.
+    - Write concise paragraphs (3-4 lines max).
+    - Use **bold**, *italics*, and bullet points for readability.
+    - Sprinkle in relevant emojis (like 🧠, 🚀, ✨) to enhance engagement.
+    - Include placeholders for visuals where appropriate: \`[Image: descriptive alt text]\`.
+    - End with a strong conclusion and a call-to-action (CTA).
+
+**Rules:**
+- The entire response MUST be a single block of Markdown.
+- Begin DIRECTLY with "Meta Title:". No preamble.
+- Write in an active voice. Be clear, concise, and grammatically perfect.
+- Avoid repetition.
+`;
+
+async function generateBlogPostStream(
+    ai: GoogleGenAI,
+    options: GenerateOptions,
+    existingPosts?: ExistingPost[]
+): Promise<ReadableStream<Uint8Array>> {
+    const { topic, tone, length } = options;
+
+    let internalLinkingInstruction = `
+    *   **Links:** Include 1-2 internal link placeholders '[Internal Link: anchor text to a relevant post]' and 1-2 external links to authoritative sources '[External Link: anchor text to a high-authority source]'.`;
+
+    if (existingPosts && existingPosts.length > 0) {
+        const postList = existingPosts.map(p => `- "${p.title}"`).join('\n');
+        internalLinkingInstruction = `
+    *   **Internal Linking:** Based on the context, naturally weave in 1-2 relevant internal links to the following existing blog posts on the site. Use the provided titles as anchor text and create plausible-looking slugs (e.g., /blog/post-title). **DO NOT** just list them at the end.
+        **Existing Posts:**
+${postList}
+    *   **External Links:** Include 1-2 external links to authoritative sources '[External Link: anchor text to a high-authority source]'.`
+    }
+    
+    const userPrompt = `
+**Topic:** "${topic}"
+**Tone:** "${tone}"
+**Length:** "${length}"
+
+**Additional Directives:**
+${internalLinkingInstruction}
+`;
+
+    const response = await ai.models.generateContentStream({
+        model: "gemini-2.5-flash",
+        contents: userPrompt,
+        config: {
+            systemInstruction: basePrompt,
+        }
+    });
+    
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        for await (const chunk of response) {
+          if (chunk.text) {
+            controller.enqueue(encoder.encode(chunk.text));
+          }
+        }
+        controller.close();
+      }
+    });
+    return stream;
+}
+
+async function generateBlogPostGrounded(ai: GoogleGenAI, options: GenerateOptions): Promise<{ content: string; groundingSources: GroundingSource[] }> {
+    const { topic, tone, length } = options;
+    const userPrompt = `
+**Factuality & Recency:** This article must be factually accurate and up-to-date. Prioritize information from your search results. All claims, statistics, and factual statements must be current and verifiable from the sources you find.
+
+**Topic:** "${topic}"
+**Tone:** "${tone}"
+**Length:** "${length}"
+`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: userPrompt,
+        config: { 
+            systemInstruction: basePrompt,
+            tools: [{ googleSearch: {} }] 
+        },
+    });
+    
+    const blockReason = response.promptFeedback?.blockReason;
+    if (blockReason) {
+        throw new Error(`Request was blocked by the safety filter. Reason: ${blockReason}.`);
+    }
+
+    const content = response.text ?? '';
+    
+    if (!content.trim()) {
+        throw new Error("Generation resulted in an empty response. Please try a different topic.");
+    }
+    
+    const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+    const groundingSources: GroundingSource[] = groundingChunks.map((chunk: any) => ({
+        title: chunk.web?.title ?? 'Untitled Source',
+        uri: chunk.web?.uri ?? '#',
+    })).filter((source: GroundingSource) => source.uri !== '#');
+
+    return { content, groundingSources };
+}
+
+async function generatePostImage(ai: GoogleGenAI, topic: string): Promise<string> {
+    const imagePrompt = `A high-quality, professional blog header image for an article about "${topic}". The style should be modern digital art, vibrant, and visually appealing, suitable for a tech or business blog.`;
+    
+    const response = await ai.models.generateImages({
+        model: 'imagen-4.0-generate-001',
+        prompt: imagePrompt,
+        config: { numberOfImages: 1, outputMimeType: 'image/jpeg', aspectRatio: '16:9' },
+    });
+
+    if (response.generatedImages && response.generatedImages.length > 0 && response.generatedImages[0]?.image?.imageBytes) {
+        return response.generatedImages[0].image.imageBytes;
+    }
+    throw new Error('Image generation failed or returned no images.');
+}
+
+async function analyzeContent(ai: GoogleGenAI, urlOrTopic: string): Promise<ResearchResult> {
+     const researchPrompt = `You are a world-class SEO strategist and content analyst. Analyze the provided input, which is either a URL to an article or a general topic. Your goal is to deconstruct it and provide actionable insights for creating a new, superior piece of content. Provide your output in the exact JSON format specified. Do not include any introductory text or markdown formatting.
+
+Input: "${urlOrTopic}"`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: researchPrompt,
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                    keyTakeaways: {
+                        type: Type.ARRAY,
+                        description: "A bulleted list of the main points and key takeaways from the source content or topic.",
+                        items: { type: Type.STRING }
+                    },
+                    suggestedTitles: {
+                        type: Type.ARRAY,
+                        description: "A list of 5-7 engaging, SEO-friendly blog post title ideas based on the analysis.",
+                        items: { type: Type.STRING }
+                    },
+                    keywords: {
+                        type: Type.OBJECT,
+                        description: "A list of relevant keywords for SEO.",
+                        properties: {
+                            primary: { type: Type.ARRAY, description: "1-3 primary keywords.", items: { type: Type.STRING }},
+                            secondary: { type: Type.ARRAY, description: "5-10 secondary or long-tail keywords.", items: { type: Type.STRING }},
+                        }
+                    },
+                    outline: {
+                        type: Type.OBJECT,
+                        description: "A proposed, well-structured outline for a new blog post on this topic.",
+                        properties: {
+                            title: { type: Type.STRING, description: "The main H2 title for the article." },
+                            sections: {
+                                type: Type.ARRAY,
+                                items: {
+                                    type: Type.OBJECT,
+                                    properties: {
+                                        heading: { type: Type.STRING, description: "An H3 subheading for a section." },
+                                        points: { type: Type.ARRAY, description: "Bulleted list of key points or subtopics to cover in this section.", items: { type: Type.STRING }}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    });
+
+    const blockReason = response.promptFeedback?.blockReason;
+    if (blockReason) {
+        throw new Error(`Content analysis failed because the request was blocked. Reason: ${blockReason}. Please try a different query.`);
+    }
+
+    const jsonText = (response.text ?? '').trim();
+    if (!jsonText) {
+        throw new Error("Content analysis returned an empty response. The topic may be too broad or restricted.");
+    }
+    return JSON.parse(jsonText) as ResearchResult;
+}
+
+async function analyzeSeo(ai: GoogleGenAI, markdownContent: string): Promise<SeoAnalysisResult> {
+    const seoAnalysisPrompt = `You are an expert SEO analyzer. Analyze the following blog post content written in Markdown. Your task is to provide a comprehensive SEO audit based on modern best practices.
+    
+1.  **Overall Score**: Assign a holistic SEO score from 0 to 100, where 100 is a perfectly optimized article.
+2.  **Keyword Analysis**: Identify the primary keyword. Calculate its density (e.g., "approx 1.5%"). Provide feedback on its placement and natural usage.
+3.  **Readability**: Assess the content's readability. Rate it (e.g., "Good", "Okay", "Needs Improvement") and give feedback on sentence length, paragraph structure, and use of active voice.
+4.  **Meta Title Analysis**: Find the "Meta Title:" line. Check its length. Provide feedback on its effectiveness and keyword inclusion.
+5.  **Meta Description Analysis**: Find the "Meta Description:" line. Check its length. Provide feedback on its quality as a search snippet.
+6.  **Heading Structure**: Analyze the use of H2, H3, and H4 headings. Comment on their logical structure and keyword usage.
+7.  **Link Analysis**: Count the number of internal ('[Internal Link:...]') and external ('[External Link:...]') link placeholders. Provide feedback on whether the count is appropriate.
+8.  **Overall Suggestions**: Provide a short list of the most critical, actionable suggestions for improvement.
+
+Return your analysis in the exact JSON format specified in the schema. Do not include any introductory text or markdown formatting.
+
+**Content to Analyze:**
+---
+${markdownContent}
+---
+`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: seoAnalysisPrompt,
+        config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                    seoScore: { type: Type.INTEGER, description: "Overall SEO score (0-100)." },
+                    keywordAnalysis: {
+                        type: Type.OBJECT,
+                        properties: {
+                            primaryKeyword: { type: Type.STRING, description: "The main keyword identified." },
+                            density: { type: Type.STRING, description: "Keyword density, e.g., '1.2%'." },
+                            feedback: { type: Type.STRING, description: "Feedback on keyword usage." }
+                        }
+                    },
+                    readability: {
+                        type: Type.OBJECT,
+                        properties: {
+                            score: { type: Type.STRING, description: "e.g., 'Good', 'Needs Improvement'." },
+                            feedback: { type: Type.STRING, description: "Feedback on readability." }
+                        }
+                    },
+                    titleAnalysis: {
+                        type: Type.OBJECT,
+                        properties: {
+                            length: { type: Type.INTEGER, description: "Character count of the title." },
+                            feedback: { type: Type.STRING, description: "Feedback on the title's SEO effectiveness." }
+                        }
+                    },
+                    metaDescriptionAnalysis: {
+                        type: Type.OBJECT,
+                        properties: {
+                            length: { type: Type.INTEGER, description: "Character count of the meta description." },
+                            feedback: { type: Type.STRING, description: "Feedback on the meta description's effectiveness." }
+                        }
+                    },
+                    headingStructure: {
+                        type: Type.OBJECT,
+                        properties: {
+                            feedback: { type: Type.STRING, description: "Feedback on heading structure and usage." }
+                        }
+                    },
+                    linkAnalysis: {
+                        type: Type.OBJECT,
+                        properties: {
+                            internalLinks: { type: Type.INTEGER, description: "Count of internal link placeholders." },
+                            externalLinks: { type: Type.INTEGER, description: "Count of external link placeholders." },
+                            feedback: { type: Type.STRING, description: "Feedback on link quantity and strategy." }
+                        }
+                    },
+                    overallSuggestions: {
+                        type: Type.ARRAY,
+                        description: "A bulleted list of the most important suggestions.",
+                        items: { type: Type.STRING }
+                    }
+                }
+            }
+        },
+    });
+
+    const blockReason = response.promptFeedback?.blockReason;
+    if (blockReason) {
+        throw new Error(`SEO analysis failed because the request was blocked. Reason: ${blockReason}.`);
+    }
+
+    const jsonText = (response.text ?? '').trim();
+    if (!jsonText) {
+        throw new Error("SEO analysis returned an empty response.");
+    }
+    return JSON.parse(jsonText) as SeoAnalysisResult;
+}
+
+async function repurposeContent(ai: GoogleGenAI, markdownContent: string, format: RepurposeFormat): Promise<string> {
+    const systemInstruction = `You are a social media marketing expert and a skilled copywriter. Your task is to repurpose a blog post into a different format for a specific platform. Adapt the tone, length, and structure to be optimal for the target platform while retaining the core message of the original article.`;
+
+    const userPrompt = `
+**Original Blog Post (Markdown):**
+---
+${markdownContent}
+---
+
+**Target Format:** ${format}
+
+**Instructions:**
+- **If Target is "Twitter Thread":**
+    - Create a compelling, numbered thread (e.g., 1/n).
+    - The first tweet must be a strong hook to grab attention.
+    - Each tweet must be under 280 characters.
+    - Use relevant hashtags and emojis.
+    - The final tweet should include a call-to-action (CTA) and a link back to the original blog post (use a placeholder like "[Link to Blog Post]").
+- **If Target is "LinkedIn Post":**
+    - Write a professional and engaging post.
+    - Start with a strong opening line to stop the scroll.
+    - Use clear, concise paragraphs with ample white space.
+    - Incorporate 3-5 relevant business-oriented hashtags.
+    - Encourage discussion with a question or a CTA.
+- **If Target is "Email Newsletter":**
+    - Write a friendly and engaging email.
+    - Start with a personalized greeting (use "[Subscriber Name]").
+    - Create a compelling subject line.
+    - Summarize the key points of the article in a skimmable format (use bullet points or short paragraphs).
+    - End with a clear CTA button or link to read the full article on the blog.
+    - Format it like an email, including Subject Line.
+
+Provide ONLY the repurposed content in plain text, without any extra commentary or markdown formatting like '##'.
+`;
+
+    const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: userPrompt,
+        config: { systemInstruction },
+    });
+    
+    const blockReason = response.promptFeedback?.blockReason;
+    if (blockReason) {
+        throw new Error(`Repurposing failed because the request was blocked. Reason: ${blockReason}.`);
+    }
+
+    const text = response.text ?? '';
+    if (!text.trim()) {
+        throw new Error("Repurposing returned an empty response.");
+    }
+    return text;
+}
+
+// --- End of functions moved from backend/geminiHandlers.ts ---
+
+
+// This function simulates the entry point of a serverless function.
+// This default export is essential for serverless function handlers in many platforms.
+export default async function handler(req: Request): Promise<Response> {
+    if (req.method !== 'POST') {
+        return new Response('Method Not Allowed', { status: 405 });
+    }
+
+    // --- SECURITY: Get API Key from environment variables on the SERVER ---
+    const API_KEY = process.env.API_KEY;
+    if (!API_KEY) {
+        return new Response(JSON.stringify({ error: "API_KEY environment variable not set on the server." }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+    }
+    const ai = new GoogleGenAI({ apiKey: API_KEY });
+
+    try {
+        const body = await req.json();
+        const { action, ...payload } = body;
+
+        switch (action) {
+            case 'generateStream': {
+                const { options, existingPosts } = payload as { options: GenerateOptions; existingPosts?: ExistingPost[] };
+                const stream = await generateBlogPostStream(ai, options, existingPosts);
+                return new Response(stream, {
+                    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+                });
+            }
+            
+            case 'generateGrounded': {
+                 const { options } = payload as { options: GenerateOptions };
+                 const result = await generateBlogPostGrounded(ai, options);
+                 return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
+            }
+
+            case 'generateImage': {
+                const { topic } = payload as { topic: string };
+                const base64Image = await generatePostImage(ai, topic);
+                return new Response(JSON.stringify({ image: base64Image }), { headers: { 'Content-Type': 'application/json' } });
+            }
+            
+            case 'analyzeContent': {
+                 const { query } = payload as { query: string };
+                 const result = await analyzeContent(ai, query);
+                 return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
+            }
+            
+            case 'analyzeSeo': {
+                 const { markdownContent } = payload as { markdownContent: string };
+                 const result = await analyzeSeo(ai, markdownContent);
+                 return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
+            }
+
+            case 'repurposeContent': {
+                const { markdownContent, format } = payload as { markdownContent: string; format: RepurposeFormat };
+                const result = await repurposeContent(ai, markdownContent, format);
+                return new Response(JSON.stringify({ content: result }), { headers: { 'Content-Type': 'application/json' } });
+            }
+
+            case 'generateVideo': {
+                const { payload } = body;
+                const { imageBase64, prompt, aspectRatio } = payload;
+                const ai_video = new GoogleGenAI({ apiKey: API_KEY });
+
+                const operation = await ai_video.models.generateVideos({
+                    model: 'veo-3.1-fast-generate-preview',
+                    prompt: prompt,
+                    image: {
+                        imageBytes: imageBase64.split(',')[1], // Remove data URL prefix
+                        mimeType: imageBase64.match(/data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+).*,.*/)?.[1] || 'image/jpeg',
+                    },
+                    config: {
+                        numberOfVideos: 1,
+                        resolution: '720p',
+                        aspectRatio: aspectRatio
+                    }
+                });
+
+                return new Response(JSON.stringify(operation), { headers: { 'Content-Type': 'application/json' } });
+            }
+
+            case 'getVideoOperationStatus': {
+                const { payload } = body;
+                const { operation } = payload;
+                const ai_video = new GoogleGenAI({ apiKey: API_KEY });
+                const updatedOperation = await ai_video.operations.getVideosOperation({ operation: operation });
+                return new Response(JSON.stringify(updatedOperation), { headers: { 'Content-Type': 'application/json' } });
+            }
+
+             case 'fetchVideo': {
+                const { payload } = body;
+                const { uri } = payload;
+                if (!uri) {
+                    return new Response(JSON.stringify({ error: 'Video URI is required.' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+                }
+
+                const videoUrl = `${uri}&key=${API_KEY}`;
+                const videoResponse = await fetch(videoUrl);
+                
+                if (!videoResponse.ok) {
+                    return new Response('Failed to fetch video from Google.', { status: videoResponse.status });
+                }
+
+                return new Response(videoResponse.body, {
+                    headers: { 
+                        'Content-Type': 'video/mp4',
+                        'Content-Length': videoResponse.headers.get('Content-Length') || '',
+                    },
+                });
+            }
+
+            default:
+                return new Response(JSON.stringify({ error: 'Invalid action' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+    } catch (e) {
+        const message = e instanceof Error ? e.message : 'An unknown internal error occurred.';
+        console.error("Proxy Error:", e);
+        return new Response(JSON.stringify({ error: message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+    }
+}
